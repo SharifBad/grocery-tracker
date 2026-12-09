@@ -190,7 +190,6 @@ def test_reading_again_keeps_who_paid_and_just_for_me(store, monkeypatch):
     no_exc(at)
     toggle(at).set_value(False).run()
     personal_toggle(at).set_value(True).run()
-    button(at, "Change the crop or read again").click().run()
     monkeypatch.setattr(extract, "extract_receipt", mock.Mock(return_value=dict(fake)))
     button(at, "Read again").click().run()
     no_exc(at)

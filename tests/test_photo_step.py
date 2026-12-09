@@ -1,4 +1,4 @@
-"""Photo step via AppTest: upload, turn, tilt, read, read again, save; PDFs and broken files."""
+"""Upload step via AppTest: photos are prepared automatically; one receipt in parts, or separate receipts."""
 import datetime
 import io
 
@@ -8,18 +8,26 @@ from PIL import Image
 from receipts import render_receipt, simulate_photo
 
 from grocery import extract
+from grocery.extract import ExtractionError
 
 
 @pytest.fixture
 def gemini(monkeypatch):
-    """Fake extract_receipt; returns the list of (data, mime) it was called with."""
+    """Fake extract_receipt. Returns the list of calls, each the list of (data, mime) it was sent.
+
+    A call whose first file is b"%PDF-bad" fails like an unreadable receipt.
+    """
     calls = []
 
     def fake(data, mime=None, on_progress=None):
-        parts = data if isinstance(data, list) else [(data, mime)]
-        calls.append(parts[0] if len(parts) == 1 else parts)
-        return {"date": datetime.date(2026, 11, 3), "date_guessed": False, "store": "REWE", "total": 9.99,
-                "items": [{"name": f"Item read #{len(calls)}", "category": "Dairy", "price": 9.99}], "tokens": 1416}
+        parts = list(data) if isinstance(data, list) else [(data, mime)]
+        calls.append(parts)
+        if parts[0][0] == b"%PDF-bad":
+            raise ExtractionError("Gemini couldn't find a receipt in that file.")
+        n = len(calls)
+        return {"date": datetime.date(2026, 11, n), "date_guessed": False, "store": f"Shop {n}", "total": float(n),
+                "items": [{"name": f"Item read #{n}", "category": "Dairy", "price": float(n), "quantity": 1}],
+                "tokens": 1000}
 
     monkeypatch.setattr(extract, "extract_receipt", fake)
     return calls
@@ -31,65 +39,45 @@ def photo():
     return simulate_photo(receipt)
 
 
-def preview_label(at):
-    return next(e.label for e in at.expander if "What Gemini will see" in e.label)
+def separate(at, on=True):
+    return next(t for t in at.toggle if "Separate receipts" in t.label).set_value(on).run()
 
 
-def test_full_photo_flow(store, gemini, photo):
+def test_photo_is_prepared_automatically_and_read(store, gemini, photo):
     at = no_exc(make_app(user="Bibi").run())
     assert button(at, "Read receipt").disabled
-
     at.file_uploader[0].set_value([("receipt.jpg", photo, "image/jpeg")]).run()
     no_exc(at)
-    assert [s.label for s in at.slider] == ["Tilt"], "no resolution slider"
-    assert "What Gemini will see: 700 ×" in preview_label(at)
-
-    fid = at.session_state["photo"]["parts"][0]["file_id"]
-    at.button(key=f"right_{fid}").click().run()
-    w, h = (int(x) for x in preview_label(at).split(": ")[1].split(" px")[0].split(" × "))
-    assert w > h, "portrait receipt is landscape after turning right"
-    at.button(key=f"left_{fid}").click().run()
-    at.slider[0].set_value(3.5).run()
-    assert at.session_state["photo"]["parts"][0]["view"] == (0, 3.5)
-    at.slider[0].set_value(0.0).run()
+    assert not at.slider and not [b for b in at.button if "Left" in b.label or "Right" in b.label], "no manual adjusting"
+    assert any("What Gemini will see (1 file)" in e.label for e in at.expander)
 
     button(at, "Read receipt").click().run()
     no_exc(at)
-    data, mime = gemini[-1]
-    sent = Image.open(io.BytesIO(data))
-    assert mime == "image/jpeg" and min(sent.size) == 700 and sent.mode == "L"
-    assert at.session_state["draft"]["items"][0]["name"] == "Item read #1"
-    assert not at.slider, "review step: the photo controls are off screen (no hidden 0-px cropper)"
+    (sent,) = gemini[-1]
+    image = Image.open(io.BytesIO(sent[0]))
+    assert sent[1] == "image/jpeg" and min(image.size) == 700 and image.mode == "L", "cropped, grey, shrunk"
+    original = Image.open(io.BytesIO(photo))
+    assert image.height / image.width > original.height / original.width, "cropped to the receipt (narrower than the photo)"
+    draft = at.session_state["draft"]
+    assert draft["items"][0]["name"] == "Item read #1" and draft["batch"] is None and "tokens" not in draft
 
-    # Back to the photo step: controls are visible again, the photo and tilt are kept.
-    button(at, "Change the crop or read again").click().run()
+    button(at, "Read again").click().run()  # straight from the review step, same files
     no_exc(at)
-    assert [s.label for s in at.slider] == ["Tilt"] and button(at, "Read again")
-    at.slider[0].set_value(2.0).run()
-    button(at, "Back to the items").click().run()
-    assert not at.slider and at.session_state["draft"]["items"][0]["name"] == "Item read #1", "items kept"
-    button(at, "Change the crop or read again").click().run()
-    assert at.slider[0].value == 2.0, "tilt remembered"
-    button(at, "Read again").click().run()
-    no_exc(at)
-    assert gemini[-1][0] != gemini[-2][0] and at.session_state["draft"]["items"][0]["name"] == "Item read #2"
-    assert not at.slider, "back on the review step after reading again"
+    assert gemini[-1] == gemini[-2] and at.session_state["draft"]["items"][0]["name"] == "Item read #2"
 
     button(at, "Save receipt").click().run()
     no_exc(at)
     assert len(store) == 1 and "draft" not in at.session_state and "photo" not in at.session_state
-    assert not at.file_uploader[0].value and not at.slider
+    assert not at.file_uploader[0].value
 
 
-def test_photo_and_adjustments_survive_a_visit_to_another_page(store, gemini, photo):
+def test_files_survive_a_visit_to_another_page(store, gemini, photo):
     at = no_exc(make_app(user="Bibi").run())
     at.file_uploader[0].set_value([("receipt.jpg", photo, "image/jpeg")]).run()
-    at.slider[0].set_value(2.5).run()
     at.switch_page("views/dashboard.py").run()
     at.switch_page("views/upload.py").run()
     no_exc(at)
-    assert at.slider[0].value == 2.5 and any("photo you added earlier" in c.value for c in at.caption)
-    assert not button(at, "Read receipt").disabled
+    assert any("files you added earlier" in c.value for c in at.caption)
     button(at, "Read receipt").click().run()
     assert len(gemini) == 1
 
@@ -100,16 +88,15 @@ def test_removing_the_file_forgets_the_photo(store, gemini, photo):
     assert "photo" in at.session_state
     at.file_uploader[0].set_value([]).run()
     no_exc(at)
-    assert "photo" not in at.session_state and not at.slider and button(at, "Read receipt").disabled
+    assert "photo" not in at.session_state and button(at, "Read receipt").disabled
 
 
 def test_pdf_is_sent_as_is(store, gemini):
     at = no_exc(make_app(user="Bibi").run())
     at.file_uploader[0].set_value([("e-receipt.pdf", b"%PDF-1.4 fake", "application/pdf")]).run()
     no_exc(at)
-    assert not at.slider
     button(at, "Read receipt").click().run()
-    assert gemini[-1] == (b"%PDF-1.4 fake", "application/pdf")
+    assert gemini[-1] == [(b"%PDF-1.4 fake", "application/pdf")]
 
 
 def test_broken_image_is_explained(store, gemini):
@@ -120,26 +107,119 @@ def test_broken_image_is_explained(store, gemini):
     assert button(at, "Read receipt").disabled
 
 
+def test_unreadable_single_receipt_keeps_the_file_to_try_again(store, gemini):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value([("bad.pdf", b"%PDF-bad", "application/pdf")]).run()
+    button(at, "Read receipt").click().run()
+    no_exc(at)
+    assert any("couldn't find a receipt" in e.value for e in at.error)
+    assert "draft" not in at.session_state and "photo" in at.session_state
+
+
+# --- One long receipt in parts (the default) ---
+
 def test_long_receipt_in_two_photos_is_read_in_one_call(store, gemini, photo):
     receipt, _ = render_receipt(seed=3)
     second = simulate_photo(receipt, seed=3)
     at = no_exc(make_app(user="Bibi").run())
     at.file_uploader[0].set_value([("top.jpg", photo, "image/jpeg"), ("bottom.jpg", second, "image/jpeg")]).run()
     no_exc(at)
-    parts = at.session_state["photo"]["parts"]
-    assert len(parts) == 2 and [s.label for s in at.slider] == ["Tilt"]
-    switch = at.get("button_group")[0]
-    assert "Part 1" in str(switch.proto) and "Part 2" in str(switch.proto)
+    assert next(t for t in at.toggle if "Separate receipts" in t.label).value is False, "one receipt by default"
     button(at, "Read receipt").click().run()
     no_exc(at)
-    sent = gemini[-1]
-    assert isinstance(sent, list) and len(sent) == 2 and all(m == "image/jpeg" for _, m in sent)
-    assert len(at.session_state["draft"]["files"]) == 2
+    assert len(gemini) == 1 and len(gemini[0]) == 2 and all(m == "image/jpeg" for _, m in gemini[0])
+    assert len(at.session_state["draft"]["files"]) == 2 and not at.session_state["queue"]
 
 
-def test_too_many_files_uses_the_first_three(store, gemini, photo):
+def test_too_many_photos_for_one_receipt_points_to_separate_receipts(store, gemini, photo):
     at = no_exc(make_app(user="Bibi").run())
     at.file_uploader[0].set_value([(f"p{i}.jpg", photo, "image/jpeg") for i in range(4)]).run()
     no_exc(at)
-    assert len(at.session_state["photo"]["parts"]) == 3
-    assert any("Only the first 3 files" in w.value for w in at.warning)
+    assert any("up to 3 photos" in e.value and "Separate receipts" in e.value for e in at.error)
+    assert button(at, "Read receipt").disabled
+    separate(at)
+    assert not at.error and not button(at, "Read 4 receipts").disabled
+
+
+def test_pdf_with_other_files_needs_separate_receipts(store, gemini, photo):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value([("a.pdf", b"%PDF-1.4 a", "application/pdf"), ("b.jpg", photo, "image/jpeg")]).run()
+    assert any("A PDF is read on its own" in e.value for e in at.error) and button(at, "Read receipt").disabled
+    separate(at)
+    assert not at.error
+
+
+# --- Separate receipts: each file read on its own, then checked one after another ---
+
+def test_separate_receipts_are_read_one_by_one_and_saved_in_turn(store, gemini, photo):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value([("mon.jpg", photo, "image/jpeg"), ("tue.pdf", b"%PDF-1.4 t", "application/pdf"),
+                                   ("wed.jpg", photo, "image/jpeg")]).run()
+    separate(at)
+    button(at, "Read 3 receipts").click().run()
+    no_exc(at)
+    assert [len(call) for call in gemini] == [1, 1, 1], "one Gemini read per receipt"
+    assert at.subheader[0].value.startswith("Receipt 1 of 3")
+    assert at.session_state["draft"]["store"] == "Shop 1" and len(at.session_state["queue"]) == 2
+
+    button(at, "Save receipt").click().run()
+    no_exc(at)
+    assert any("Next: receipt 2 of 3" in s.value for s in at.success)
+    assert at.subheader[0].value.startswith("Receipt 2 of 3") and at.session_state["draft"]["store"] == "Shop 2"
+
+    button(at, "Skip").click().run()  # don't save Tuesday's
+    no_exc(at)
+    assert at.subheader[0].value.startswith("Receipt 3 of 3")
+    assert not [b for b in at.button if "Skip" in b.label], "last one: Discard, not Skip"
+    button(at, "Save receipt").click().run()
+    no_exc(at)
+    assert sorted(r["store"] for r in store.values()) == ["Shop 1", "Shop 3"]
+    assert "draft" not in at.session_state and not at.session_state.get("queue")
+    assert not at.file_uploader[0].value and button(at, "Read receipt").disabled, "back to an empty upload step"
+
+
+def test_each_separate_receipt_keeps_its_own_choices_and_read_again(store, gemini, photo):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value([("a.pdf", b"%PDF-1.4 a", "application/pdf"), ("b.pdf", b"%PDF-1.4 b", "application/pdf")]).run()
+    separate(at)
+    button(at, "Read 2 receipts").click().run()
+    next(t for t in at.toggle if "I paid for this" in t.label).set_value(False).run()
+    button(at, "Read again").click().run()
+    no_exc(at)
+    assert gemini[-1] == [(b"%PDF-1.4 a", "application/pdf")], "read again uses this receipt's own file"
+    assert at.session_state["draft"]["paid_by"] == "Dad" and at.subheader[0].value.startswith("Receipt 1 of 2")
+    button(at, "Save receipt").click().run()
+    assert next(t for t in at.toggle if "I paid for this" in t.label).value is True, "the next receipt starts fresh"
+    assert len(store) == 1 and next(iter(store.values()))["paid_by"] == "Dad"
+
+
+def test_unreadable_files_are_listed_and_the_rest_continue(store, gemini, photo):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value([("good.jpg", photo, "image/jpeg"), ("bad.pdf", b"%PDF-bad", "application/pdf")]).run()
+    separate(at)
+    button(at, "Read 2 receipts").click().run()
+    no_exc(at)
+    assert any("bad.pdf: Gemini couldn't find a receipt" in w.value for w in at.warning)
+    assert at.session_state["draft"]["files"][0][2] == "good.jpg" and at.session_state["draft"]["batch"] is None
+
+
+def test_discard_the_rest_of_the_batch(store, gemini, photo):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value([(f"r{i}.pdf", f"%PDF-1.4 {i}".encode(), "application/pdf") for i in range(3)]).run()
+    separate(at)
+    button(at, "Read 3 receipts").click().run()
+    button(at, "Save receipt").click().run()
+    button(at, "Discard the 1 receipt still to check").click().run()
+    no_exc(at)
+    assert len(store) == 1 and "draft" not in at.session_state and not at.session_state.get("queue")
+
+
+def test_batch_survives_a_visit_to_another_page(store, gemini, photo):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value([("a.pdf", b"%PDF-1.4 a", "application/pdf"), ("b.pdf", b"%PDF-1.4 b", "application/pdf")]).run()
+    separate(at)
+    button(at, "Read 2 receipts").click().run()
+    at.switch_page("views/dashboard.py").run()
+    at.switch_page("views/upload.py").run()
+    no_exc(at)
+    assert at.subheader[0].value.startswith("Receipt 1 of 2") and len(at.session_state["queue"]) == 1

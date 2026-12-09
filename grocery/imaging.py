@@ -1,4 +1,4 @@
-"""Receipt photo handling: fix orientation, guess the crop box, and shrink the crop for Gemini.
+"""Receipt photo handling: fix orientation, find the receipt, and shrink it for Gemini.
 
 No Streamlit imports, so this can be tested and used from scripts.
 """
@@ -20,7 +20,7 @@ from PIL import Image, ImageOps
 # size doesn't change token cost; Gemini's media_resolution setting does, see config.py.)
 OCR_SHORT_SIDE = 700          # ~110 KB per receipt
 JPEG_QUALITY = 80
-WORKING_SHORT_SIDE = 2000     # uploads are downscaled to this on load so editing stays fast
+WORKING_SHORT_SIDE = 2000     # uploads are downscaled to this on load so finding the receipt stays fast
 
 
 MIN_SIDE = 50  # smaller than this can't be a readable receipt
@@ -61,19 +61,6 @@ def load_photo(data, max_short_side=None):
     if max_short_side and min(img.size) > max_short_side:
         scale = max_short_side / min(img.size)
         img = img.resize((round(img.width * scale), round(img.height * scale)), Image.Resampling.LANCZOS)
-    return img
-
-
-def rotate(img, quarter_turns=0, tilt=0.0):
-    """Rotate by quarter_turns x 90 degrees, then by `tilt` degrees (both clockwise when positive).
-
-    Tilting expands the canvas; the exposed corners are filled white like receipt paper.
-    """
-    turns = quarter_turns % 4
-    if turns:
-        img = img.transpose({1: Image.Transpose.ROTATE_270, 2: Image.Transpose.ROTATE_180, 3: Image.Transpose.ROTATE_90}[turns])
-    if tilt:
-        img = img.rotate(-tilt, resample=Image.Resampling.BICUBIC, expand=True, fillcolor="white")
     return img
 
 
@@ -148,9 +135,3 @@ def prepare_for_gemini(img, box=None, short_side=OCR_SHORT_SIDE):
     img.save(buf, "JPEG", quality=JPEG_QUALITY, optimize=True)
     return buf.getvalue()
 
-
-def display_copy(img, max_width=340, max_height=460):
-    """A small copy that fits a phone screen, plus the factor to scale its coordinates back up."""
-    small = img.copy()
-    small.thumbnail((max_width, max_height))
-    return small, img.width / small.width

@@ -68,6 +68,7 @@ MAX_ATTEMPTS = 5      # Gemini calls, retried only on rate-limit/server/network 
 RETRY_DELAY_S = 5
 
 UPLOAD_TYPES = ["jpg", "jpeg", "png", "webp", "pdf"]
+MAX_RECEIPTS_AT_ONCE = 10  # files per upload with "Separate receipts" on (each is its own Gemini read)
 
 DEFAULT_APP_URL = "https://cbecbczmjofch87t5gmwuf.streamlit.app/"
 
