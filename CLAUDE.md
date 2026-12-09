@@ -7,7 +7,7 @@
 - `code_refresh.py`: reloads the `grocery` package after an in-place code update on Streamlit Cloud (see Robustness rules).
 - `app.py`: entry point. Sets page config and runs the sign-in gate (`require_family_member`). Navigation is `st.navigation(position="hidden")` plus a row of `st.page_link`s and a 👤 popover (backup, sign out) at the top of every page; the mobile sidebar stayed open over the page after each navigation. It also sets `st.session_state["page_changed"]` so pages can restore state after a visit elsewhere.
 - `views/`: one script per page. They are **not** in `pages/`, so Streamlit's automatic page discovery doesn't apply.
-  - `upload.py`: two modes that are never on screen together. The **photo step** (upload, `photo_editor`, "Read with Gemini", or manual entry) and, once a draft exists, the **review step** (editor, Save). "📷 Change the crop or read again" sets `photo_open` to go back. The draft lives in `st.session_state["draft"]`. Don't put the cropper in a collapsed expander: it sizes itself to 0 px.
+  - `upload.py`: two modes that are never on screen together. The **upload step** (file uploader, the "🧾 Separate receipts" toggle, a "👀 What Gemini will see" preview, "Read with Gemini", or manual entry) and, once a draft exists, the **review step** (editor, "🔄 Read again", Save). The draft lives in `st.session_state["draft"]`, and it keeps its prepared files so "Read again" works after the upload is gone.
   - `dashboard.py`: month picker, metrics compared with the previous month, breakdowns by category, week and family member, and a 12-month trend.
   - `history.py`: table of receipts for a month. Selecting a row opens the editor (save or delete). The selection is remembered **by receipt id** (`history_selected`), the table key includes a hash of the listed ids, and Save/Delete buttons are keyed by id. Other family members add and delete receipts concurrently, and a row index can silently point at a different receipt.
   - `prices.py`: price tracking. Recent changes of 5% or more per item and store, and a per-item lookup with history and the cheapest store lately.
@@ -16,8 +16,8 @@
   - `config.py`: constants (`CATEGORIES`, `GEMINI_MODEL`, retry settings). Does not import Streamlit.
   - `utils.py`: pure helpers (`to_money`, `normalize_category`, month helpers, `month_weeks`). Does not import Streamlit, so `scripts/` can use it.
   - `auth.py`: sign-in. The typed name must match one in `st.secrets["FAMILY"]` (case-insensitive), and the shared `FAMILY_CODE` must match (case and surrounding spaces ignored). The canonical name goes in `st.session_state["user"]` and a fingerprint of the code in `"code_fingerprint"`; `current_user()` returns the name.
-  - `imaging.py`: pure PIL/numpy. EXIF fix, rotate and tilt, auto-detected crop box (Otsu threshold), and `prepare_for_gemini` (crop, grayscale, shrink so the short side is 700 px, JPEG q80).
-  - `photo_editor.py`: the photo UI. ↺/↻ buttons, a tilt slider (±15°), a crop box (`streamlit-cropper`), and a preview of what Gemini will see. The photo and its adjustments live in `st.session_state["photo"]`, not in the file uploader, so they survive page switches and the review step; `sync_upload` loads new files and forgets the photo when it's removed with ✕. `remount()` makes the cropper restart from the last crop when it comes back on screen.
+  - `imaging.py`: pure PIL/numpy. EXIF fix, auto-detected crop box (Otsu threshold), and `prepare_for_gemini` (crop, grayscale, shrink so the short side is 700 px, JPEG q80).
+  - `photos.py`: uploaded files, prepared once on upload. Photos go through EXIF fix → auto-crop → `prepare_for_gemini`; PDFs are kept as they are. The prepared files live in `st.session_state["photo"]`, not in the file uploader, so they survive page switches; `sync_upload` loads new files (reusing ones it already has by `file_id`) and forgets them when they're removed with ✕. Coming back from another page leaves the uploader empty, so `page_changed` marks the kept files as no longer in the uploader instead of clearing them.
   - `extract.py`: Gemini call with a pydantic `response_schema` (categories are always a valid enum), low-token settings, the add-up check with one re-read, and capped busy-retries.
   - `db.py`: **the only module that talks to Supabase.** Reads are cached with `st.cache_data`; every write calls `_invalidate()`.
   - `ui.py`: shared widgets (`receipt_editor`, `month_picker`, `flash`, `euro`).
@@ -31,7 +31,7 @@
 - `item_lines` view: items joined with their receipt's date, store, uploader payer (`coalesce(paid_by, uploaded_by)`) and `personal`. The dashboard reads this. New view columns must go at the end: `create or replace view` can only append.
 - **All writes go through `save_receipt(p_receipt, p_items, p_user, p_id)`.** It creates the receipt, or updates it and replaces its items, in one transaction. Don't insert into the tables separately.
 - Week and month are computed in Python from `purchased_on`, not stored. The dashboard's "By week" uses `utils.month_weeks`: Monday-to-Sunday weeks cut at the month's edges, labelled with their dates ("1 Nov", "2–8 Nov"), so the bars add up to the month's total. Empty weeks show as 0. (It used ISO week numbers before: a month starting on a Sunday showed that one day as a whole "week", and "2026-W45" meant nothing to anyone.)
-- **Receipt photos are never stored.** Gemini reads the cropped, shrunk JPEG, and the review step previews it from memory (`st.session_state["draft"]`). Only the extracted data and the uploader's name are saved. This was the owner's choice, to save space; don't add image storage back unless asked.
+- **Receipt photos are never stored.** Gemini reads the auto-cropped, shrunk JPEG, and the review step previews it from memory (`st.session_state["draft"]`). Only the extracted data and the uploader's name are saved. This was the owner's choice, to save space; don't add image storage back unless asked.
 
 ## Security model
 
@@ -62,9 +62,9 @@ GitHub Actions (`.github/workflows/tests.yml`) runs both on every push.
 - `tests/helpers.make_app(user=...)` builds an `AppTest` with test secrets, and `user` skips sign-in. It always sets a dummy key: with no secrets at all, Streamlit falls back to reading the real `.streamlit/secrets.toml` from the working directory. It also sets `client.showErrorDetails` to full via `config.set_option`; the environment variable doesn't override the repo's `config.toml`.
 - The `store` fixture (`tests/conftest.py`) replaces `grocery.db` with an in-memory fake. `tests/test_db.py` runs the real supabase client against a local fake HTTP server instead.
 - `tests/receipts.py` renders synthetic thermal receipts and "phone photos". It falls back to Pillow's built-in font where DejaVu or Menlo is missing.
-- AppTest tips: change pages with `at.switch_page("views/...")`; upload with `at.file_uploader[0].set_value((name, bytes, mime))`; to jump to the review step, put a `draft` in `at.session_state`. The cropper is a custom component, so under AppTest it returns its default box.
+- AppTest tips: change pages with `at.switch_page("views/...")`; upload with `at.file_uploader[0].set_value((name, bytes, mime))`; to jump to the review step, put a `draft` in `at.session_state`.
 - `tests/sql/schema_v1.sql` is the first released schema. The SQL test upgrades from it to check that re-running `schema.sql` on an existing database works.
-- The crop box and the backup download were checked by hand-run Playwright scripts (Chromium at phone size, against a copy of the app with fake secrets and a fake Supabase). They are not part of CI.
+- The separate-receipts flow (2026-12-09), the backup download and the earlier crop box were checked by hand-run Playwright scripts (Chromium at phone size, against a copy of the app with fake secrets and a fake Supabase). They are not part of CI.
 - Never test against the production Supabase project; it holds the family's live data.
 
 ## Gemini token use
@@ -104,7 +104,9 @@ Measured 2026-11-06 with gemini-3.8-flash on simulated phone photos of 25- and 4
 - **Stay signed in** (`auth.py`): a 30-day cookie `gt_remember` holding the name, the expiry and an HMAC keyed with `FAMILY_CODE`. It's set via `st.html(..., unsafe_allow_javascript=True)` and read with `st.context.cookies`. Changing the code or removing the name revokes it, and sign-out deletes it (`_signed_out` stops an immediate re-login from the stale cookie in the same session).
   - **Streamlit Cloud doesn't pass the cookie to the server** (verified live 2026-11-07: the cookie is written, but `st.context.cookies` never sees it). So the sign-in page also includes `_hand_over_cookie`: a script that reads the cookie in the browser and reloads **the app's own frame** once with `?remember=<token>`. The app checks the token and deletes the parameter. It must not navigate `window.top`, because Cloud's iframe sandbox lacks `allow-top-navigation`. An invalid or expired token clears the cookie instead of handing over again, so there's no loop.
   - Verified in a Cloud simulation (sandboxed same-origin iframe, server blind to cookies) in Chromium and WebKit/iPhone: staying signed in, sign-out, and no reload loop.
-- **Long receipts**: up to `extract.MAX_PARTS` (3) photos per receipt, each with its own turn, tilt and crop, switched with "Part 1/2/3". All parts are sent in one Gemini call, plus a note to list overlapping items once; the note is only added for 2+ parts. A PDF is read on its own.
+- **Photos are prepared automatically** (2026-12-09). There used to be turn buttons, a tilt slider and a crop box (`streamlit-cropper`); the owner had them removed because cropping by hand barely changed token use (pixel size doesn't change tokens, see above). The phone's EXIF rotation and the auto-crop remain.
+- **Long receipts**: up to `extract.MAX_PARTS` (3) photos of **one** receipt. All parts are sent in one Gemini call, plus a note to list overlapping items once; the note is only added for 2+ parts. A PDF is read on its own.
+- **Separate receipts** (toggle "🧾 Separate receipts (different shops or days)", off by default): every file is its own receipt, up to `config.MAX_RECEIPTS_AT_ONCE` (10). "✨ Read N receipts" reads them one by one; the first becomes the draft, the rest wait in `st.session_state["queue"]`, and reads that failed are listed in `"read_failures"` while the others go on. Each draft carries `batch = (n, total)` for the "Receipt n of N" heading. Save or "⏭️ Skip" moves to the next one (the last one shows Discard), and "🗑️ Discard the N receipts still to check" drops the rest. Each receipt has its own "I paid for this", "Just for me" and "Read again". With the toggle off, 4+ photos or a PDF among other files shows an error that points to the toggle.
 - **After deploying these:** re-run `supabase/schema.sql` in Supabase to create `category_memory` and `budgets`. It's safe to re-run.
 
 ## Quantities
@@ -129,7 +131,7 @@ Measured 2026-11-06 with gemini-3.8-flash on simulated phone photos of 25- and 4
 - **Database errors:** reads go through `ui.database_errors(...)`, which shows a friendly message and stops. Writes catch exceptions and keep the user's input. The duplicate check may fail silently, because a warning-only check must never block Save. `db.save_receipt` and `db.delete_receipt` invalidate caches in a `finally` block, since a save can succeed even when its reply is lost.
 - **Unexpected errors:** `.streamlit/config.toml` sets `showErrorDetails = "none"`, so users see a generic message; details go to the Streamlit Cloud logs.
 - **Gemini retries:** decided only by `APIError.code` (408, 429, 5xx) or network errors, never by text in the message. If the detailed re-read fails, the first read is kept.
-- **Images:** `imaging.load_photo` puts transparency onto white, rescales 16-bit images, rejects tiny or garbage files with `UnusableImage`, and decodes huge JPEGs at reduced size. `imaging.clamp_box` keeps crop boxes inside the picture.
+- **Images:** `imaging.load_photo` puts transparency onto white, rescales 16-bit images, rejects tiny or garbage files with `UnusableImage`, and decodes huge JPEGs at reduced size. `imaging.clamp_box` keeps crop boxes inside the picture. An unusable file is reported by name and the others are still read.
 - **Money text:** `utils.parse_money` handles `1.234,56`, `1,234.56`, `EUR 2,50` and the Unicode minus, and returns None when it can't read the value. The import script reports unreadable cells and can be re-run safely, because it skips receipts already imported.
 
 ## Logo and profile photos
@@ -142,8 +144,6 @@ Measured 2026-11-06 with gemini-3.8-flash on simulated phone photos of 25- and 4
 - **Images:** use `ui.crisp_image(path_or_bytes, width)` rather than `st.image(..., width=N)`. Streamlit resizes the file on the server to exactly N px, which looks blurry on 2–3× phone and Retina screens. `crisp_image` sends the full-resolution file and lets the browser scale it. (`st.image` with no width is fine.)
 - **Sign-in page spacing:** the top padding there is reduced to 4.5rem. Below about 3.75rem, Streamlit's header bar covers the top of the logo.
 
-- `streamlit-cropper` (pinned 0.3.1) uses a fabric.js canvas. The first tap selects the box, and only then do the corner handles appear. A drag without a tap first moves the box instead of resizing it. The UI caption says so.
-- The cropper reads its starting box only when created. `photo_editor` therefore keeps `crop_start` fixed for each cropper key; the key changes on rotate or tilt. Passing a new start box on every run could make it jump while being dragged.
 - `st.columns` stacks on phones. Use `st.container(horizontal=True)` for button rows that should stay on one line.
 
 - Streamlit reruns the whole page on every interaction. Keep network calls in cached functions in `db.py`.
