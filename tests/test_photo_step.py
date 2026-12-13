@@ -15,17 +15,23 @@ from grocery.extract import ExtractionError
 def gemini(monkeypatch):
     """Fake extract_receipt. Returns the list of calls, each the list of (data, mime) it was sent.
 
-    A call whose first file is b"%PDF-bad" fails like an unreadable receipt.
+    A call whose first file is b"%PDF-bad" fails like an unreadable receipt. Other markers:
+    b"%PDF-nodate" (no date found), b"%PDF-off" (items don't add up), b"%PDF-same" (always the same receipt).
     """
     calls = []
 
     def fake(data, mime=None, on_progress=None):
         parts = list(data) if isinstance(data, list) else [(data, mime)]
         calls.append(parts)
-        if parts[0][0] == b"%PDF-bad":
+        first = parts[0][0]
+        if first == b"%PDF-bad":
             raise ExtractionError("Gemini couldn't find a receipt in that file.")
         n = len(calls)
-        return {"date": datetime.date(2026, 11, n), "date_guessed": False, "store": f"Shop {n}", "total": float(n),
+        if first == b"%PDF-same":
+            return {"date": datetime.date(2026, 11, 20), "date_guessed": False, "store": "Lidl", "total": 9.99,
+                    "items": [{"name": "Käse", "category": "Dairy", "price": 9.99, "quantity": 1}], "tokens": 1000}
+        return {"date": datetime.date(2026, 11, n), "date_guessed": first == b"%PDF-nodate", "store": f"Shop {n}",
+                "total": float(n) + (1 if first == b"%PDF-off" else 0),
                 "items": [{"name": f"Item read #{n}", "category": "Dairy", "price": float(n), "quantity": 1}],
                 "tokens": 1000}
 
@@ -223,3 +229,76 @@ def test_batch_survives_a_visit_to_another_page(store, gemini, photo):
     at.switch_page("views/upload.py").run()
     no_exc(at)
     assert at.subheader[0].value.startswith("Receipt 1 of 2") and len(at.session_state["queue"]) == 1
+
+
+# --- Upload all: save without checking, keep the ones that need a look ---
+
+def pdfs(*names):
+    return [(f"{name}.pdf", f"%PDF-{name}".encode(), "application/pdf") for name in names]
+
+
+def test_upload_all_saves_every_receipt_without_checking(store, gemini):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value(pdfs("1.4 a", "1.4 b", "1.4 c")).run()
+    assert not [b for b in at.button if "Upload all" in b.label], "only for separate receipts"
+    separate(at)
+    button(at, "Upload all 3").click().run()
+    no_exc(at)
+    assert [len(call) for call in gemini] == [1, 1, 1]
+    assert sorted(r["store"] for r in store.values()) == ["Shop 1", "Shop 2", "Shop 3"]
+    assert all(r["paid_by"] == "Bibi" and not r["personal"] for r in store.values())
+    assert "draft" not in at.session_state and not at.file_uploader[0].value, "nothing to check: back to an empty upload"
+    (message,) = [s.value for s in at.success]
+    assert "Saved 3 receipts" in message and "Shop 2 · 2 Nov · €2.00 · 1 item" in message and "History" in message
+
+
+def test_upload_all_keeps_the_ones_that_need_a_look(store, gemini):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value(pdfs("1.4 a", "nodate", "off", "bad", "1.4 e")).run()
+    separate(at)
+    button(at, "Upload all 5").click().run()
+    no_exc(at)
+    assert sorted(r["store"] for r in store.values()) == ["Shop 1", "Shop 5"]
+    assert any("Saved 2 receipts" in s.value and "2 need a quick look" in s.value for s in at.success)
+    assert any("bad.pdf: Gemini couldn't find a receipt" in w.value for w in at.warning), "unreadable file listed"
+    assert at.subheader[0].value.startswith("Receipt 1 of 2")
+    assert any("Not saved yet: no date found" in i.value for i in at.info)
+
+    button(at, "Save receipt").click().run()  # checked and saved
+    no_exc(at)
+    assert at.subheader[0].value.startswith("Receipt 2 of 2")
+    assert any("items add up to €3.00, not €4.00" in i.value for i in at.info)
+    button(at, "Discard").click().run()
+    no_exc(at)
+    assert len(store) == 3 and "draft" not in at.session_state
+
+
+def test_upload_all_keeps_likely_duplicates(store, gemini):
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value(pdfs("same", "1.4 b", "same")).run()  # the same receipt uploaded twice
+    separate(at)
+    button(at, "Upload all 3").click().run()
+    no_exc(at)
+    assert sorted(r["store"] for r in store.values()) == ["Lidl", "Shop 2"], "the second copy isn't saved"
+    assert any("already saved" in i.value for i in at.info)
+    assert at.session_state["draft"]["batch"] is None and not at.session_state["queue"]
+
+
+def test_upload_all_keeps_a_receipt_it_could_not_save(store, gemini, monkeypatch):
+    from grocery import db
+    real_save = db.save_receipt
+
+    def flaky(receipt, items, user, receipt_id=None):
+        if receipt["store"] == "Shop 1":
+            raise ConnectionError("dropped")
+        return real_save(receipt, items, user, receipt_id)
+
+    monkeypatch.setattr(db, "save_receipt", flaky)
+    at = no_exc(make_app(user="Bibi").run())
+    at.file_uploader[0].set_value(pdfs("1.4 a", "1.4 b")).run()
+    separate(at)
+    button(at, "Upload all 2").click().run()
+    no_exc(at)
+    assert [r["store"] for r in store.values()] == ["Shop 2"]
+    assert any("couldn't save it" in i.value for i in at.info)
+    assert at.session_state["draft"]["store"] == "Shop 1", "kept with its items, ready to save again"

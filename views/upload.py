@@ -8,6 +8,10 @@ one Gemini call, or one PDF. With "🧾 Separate receipts" on, every file is its
 a week of shopping trips): each is read on its own, then they are reviewed and saved one at a
 time. The one on screen is st.session_state["draft"]; the rest wait in "queue". Everything lives
 in session state, so it survives switching pages.
+
+"⚡ Upload all" skips the review: each receipt is saved as soon as it's read, unless it needs a
+look (needs_a_look: no items, no date, no total or one the items don't add up to, a likely
+duplicate). Those go to the review queue with the reason in draft["check_why"].
 """
 import logging
 
@@ -16,7 +20,7 @@ import streamlit as st
 from grocery import db, photos
 from grocery.auth import current_user, family_members
 from grocery.config import MAX_RECEIPTS_AT_ONCE, UPLOAD_TYPES
-from grocery.extract import MAX_PARTS, ExtractionError, extract_receipt
+from grocery.extract import ADDS_UP_TOLERANCE, MAX_PARTS, ExtractionError, extract_receipt
 from grocery.ui import euro, flash, receipt_editor, show_receipt_file, store_options
 from grocery.utils import item_key, today
 
@@ -77,6 +81,55 @@ def read(files, status):
     return {**result, "files": files}, tokens
 
 
+def needs_a_look(draft):
+    """Why "Upload all" shouldn't save this receipt unchecked: a list of reasons, [] if it looks fine."""
+    if not draft["items"]:
+        return ["Gemini found no items"]
+    reasons = []
+    if draft["date_guessed"]:
+        reasons.append("no date found")
+    elif draft["purchased_on"] > today():
+        reasons.append("the date is in the future")
+    if not draft["store"]:
+        reasons.append("no shop name found")
+    if draft["total"] is None:
+        reasons.append("no total to check the items against")
+    else:
+        items_sum = round(sum(i["price"] for i in draft["items"]), 2)
+        if abs(items_sum - draft["total"]) > ADDS_UP_TOLERANCE:
+            reasons.append(f"the items add up to {euro(items_sum)}, not {euro(draft['total'])}")
+    if not reasons:
+        try:
+            if db.find_duplicates(draft["purchased_on"], draft["store"], draft["total"]):
+                reasons.append("it looks like a receipt that's already saved")
+        except Exception:
+            log.exception("Duplicate check failed")
+            reasons.append("couldn't check whether it's already saved")
+    return reasons
+
+
+def save_as_read(draft):
+    """Save a receipt exactly as Gemini read it: paid by the uploader, for the family."""
+    db.save_receipt(
+        {k: draft[k] for k in ("purchased_on", "store", "total", "paid_by", "personal")},
+        [i for i in draft["items"] if i["name"]],
+        user=current_user(),
+    )
+
+
+def describe(draft):
+    day = draft["purchased_on"]
+    total = euro(draft["total"]) if draft["total"] is not None else "no total"
+    n = len(draft["items"])
+    return f"{draft['store'] or 'Unknown shop'} · {day.day} {day:%b} · {total} · {n} item{'s' if n != 1 else ''}"
+
+
+def show_failures(failures):
+    st.warning("Gemini couldn't read " + ("this file" if len(failures) == 1 else "these files")
+               + ", so they were left out. Add them again, or enter them by hand.\n\n"
+               + "\n".join(f"- {f}" for f in failures))
+
+
 def reset():
     """Forget the draft, the queue and the files; a new uploader key empties the file uploader."""
     for key in (DRAFT, QUEUE, FAILED):
@@ -99,6 +152,8 @@ draft = st.session_state.get(DRAFT)
 
 # --- Upload step: files in, Gemini reads them ---
 if draft is None:
+    if failures := st.session_state.pop(FAILED, None):  # from an "Upload all" with nothing left to check
+        show_failures(failures)
     uploaded = st.file_uploader(
         "Receipt photos or PDFs", type=UPLOAD_TYPES, accept_multiple_files=True,
         key=f"upload_{st.session_state.get('upload_no', 0)}",
@@ -112,7 +167,7 @@ if draft is None:
     separate = st.toggle(
         "🧾 Separate receipts (different shops or days)", value=st.session_state.get(SEPARATE, False),
         key="separate_toggle",
-        help="On: every photo or PDF is its own receipt, and you check them one after another. "
+        help="On: every photo or PDF is its own receipt. Check them one after another, or ⚡ upload them all at once. "
              f"Off: the photos are parts of one long receipt (up to {MAX_PARTS}).",
     )
     st.session_state[SEPARATE] = separate
@@ -133,37 +188,76 @@ if draft is None:
                 show_receipt_file(data, mime, name)
 
     groups = [[f] for f in files] if separate else ([files] if files else [])
+    many = len(groups) > 1
     c1, c2 = st.columns([2, 1])
-    label = f"✨ Read {len(groups)} receipts with Gemini" if len(groups) > 1 else "✨ Read receipt with Gemini"
-    if c1.button(label, type="primary", disabled=not files or bool(problem), width="stretch"):
-        drafts, failures, tokens = [], [], 0
-        with st.status(f"Reading {len(groups)} receipts with Gemini…" if len(groups) > 1
-                       else "Reading your receipt with Gemini…", expanded=True) as status:
+    if many:
+        check_each = c1.button(f"✨ Read {len(groups)} receipts and check each", type="primary",
+                               disabled=bool(problem), width="stretch")
+        upload_all = c2.button(f"⚡ Upload all {len(groups)}", disabled=bool(problem), width="stretch")
+        st.caption("⚡ **Upload all** saves each receipt as soon as Gemini has read it, paid by you and for the family. "
+                   "Any that need a look (no date, items that don't add up, already saved…) are kept for you to check.")
+    else:
+        check_each = c1.button("✨ Read receipt with Gemini", type="primary", disabled=not files or bool(problem),
+                               width="stretch")
+        upload_all = False
+    if check_each or upload_all:
+        to_check, saved, failures, tokens = [], [], [], 0
+        doing = "Reading and saving" if upload_all else "Reading"
+        with st.status(f"{doing} {len(groups)} receipts with Gemini…" if many else "Reading your receipt with Gemini…",
+                       expanded=True) as status:
             for n, group in enumerate(groups, 1):
-                if len(groups) > 1:
-                    status.write(f"**Receipt {n} of {len(groups)}** · {group[0][2]}")
+                name = group[0][2]
+                if many:
+                    status.write(f"**Receipt {n} of {len(groups)}** · {name}")
                 try:
                     fields, used = read(group, status)
                 except ExtractionError as e:
-                    failures.append((group[0][2], str(e)))
+                    failures.append(f"{name}: {e}" if many else str(e))
                     continue
                 tokens += used
-                drafts.append(new_draft(**fields))
-            if not drafts:
-                status.update(label="❌ Couldn't read the receipt" + ("s" if len(groups) > 1 else ""), state="error")
-                for name, error in failures:
-                    st.error(f"{name}: {error}" if len(groups) > 1 else error)
+                one = new_draft(**fields)
+                if upload_all:
+                    reasons = needs_a_look(one)
+                    if not reasons:
+                        try:
+                            save_as_read(one)
+                        except Exception:
+                            log.exception("Saving a receipt failed")
+                            reasons = ["couldn't save it (the connection may have dropped)"]
+                        else:
+                            saved.append(one)
+                            status.write(f"💾 Saved: {describe(one)}")
+                            continue
+                    one["check_why"] = reasons
+                    status.write("👀 Kept for you to check: " + "; ".join(reasons))
+                to_check.append(one)
+            if not to_check and not saved:
+                status.update(label="❌ Couldn't read the receipt" + ("s" if many else ""), state="error")
+                for failure in failures:
+                    st.error(failure)
                 st.stop()
             status.update(label=f"✅ Done ({tokens:,} Gemini tokens)", state="complete", expanded=False)
-        if len(drafts) > 1:
-            for n, d in enumerate(drafts, 1):
-                d["batch"] = (n, len(drafts))
-        photos.clear_photo()  # each draft keeps its own files for "Read again"
-        st.session_state[QUEUE] = drafts[1:]
-        st.session_state[FAILED] = [f"{name}: {error}" for name, error in failures]
-        start_draft(drafts[0])
+        if len(to_check) > 1:
+            for n, d in enumerate(to_check, 1):
+                d["batch"] = (n, len(to_check))
+        if saved:
+            left = len(to_check)
+            flash(f"⚡ Saved {len(saved)} receipt{'s' if len(saved) != 1 else ''}, paid by you and for the family 🎉\n\n"
+                  + "\n".join(f"- {describe(d)}" for d in saved)
+                  + (f"\n\n{left} need{'s' if left == 1 else ''} a quick look before saving." if left
+                     else "\n\nYou can change any of them in 🧾 History."))
+        if to_check:
+            photos.clear_photo()  # each draft keeps its own files for "Read again"
+            st.session_state[QUEUE] = to_check[1:]
+            st.session_state[FAILED] = failures
+            start_draft(to_check[0])
+        else:
+            reset()
+            st.session_state[FAILED] = failures
         st.rerun()
-    if c2.button("✍️ Enter manually", width="stretch"):
+    manual = (st.button("✍️ Enter manually instead", type="tertiary") if many
+              else c2.button("✍️ Enter manually", width="stretch"))
+    if manual:
         start_draft(new_draft())
         st.rerun()
     st.stop()
@@ -173,9 +267,9 @@ batch = draft.get("batch")
 queue = st.session_state.get(QUEUE) or []
 st.subheader(f"Receipt {batch[0]} of {batch[1]}: check and fix, then save" if batch else "Check and fix, then save")
 if failures := st.session_state.get(FAILED):
-    st.warning("Gemini couldn't read " + ("this file" if len(failures) == 1 else "these files")
-               + ", so they were left out. Add them again afterwards, or enter them by hand.\n\n"
-               + "\n".join(f"- {f}" for f in failures))
+    show_failures(failures)
+if why := draft.get("check_why"):
+    st.info("👀 Not saved yet: " + "; ".join(why) + ".")
 if draft["files"]:
     with st.expander("🧾 What Gemini read"):
         for data, mime, name in draft["files"]:
