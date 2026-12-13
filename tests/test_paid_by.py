@@ -154,8 +154,8 @@ def test_dashboard_splits_family_and_personal_spending(store):
 def test_person_label_merges_spellings_and_labels_imports():
     from grocery.utils import person_label
 
-    family = ["Shiqing", "Charif"]
-    assert [person_label(n, family) for n in ("Shiqing", "shiqing ", "SHIQING", "Charif")] == ["Shiqing"] * 3 + ["Charif"]
+    family = ["Anna", "Ben"]
+    assert [person_label(n, family) for n in ("Anna", "anna ", "ANNA", "Ben")] == ["Anna"] * 3 + ["Ben"]
     assert person_label("sheet-import", family) == "📄 Imported" and person_label("Oma", family) == "Oma"
     assert person_label(None, family) == "Unknown"
 

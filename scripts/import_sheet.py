@@ -3,8 +3,10 @@
 Run from the repo root after creating the schema (supabase/schema.sql):
 
     pip install gspread google-auth
-    python scripts/import_sheet.py            # dry run: prints what would be imported
-    python scripts/import_sheet.py --commit   # writes to Supabase
+    python scripts/import_sheet.py --sheet SHEET_URL            # dry run: prints what would be imported
+    python scripts/import_sheet.py --sheet SHEET_URL --commit   # writes to Supabase
+
+SHEET_URL is the sheet's address; share the sheet with the service account (read-only is enough).
 
 Reads .streamlit/secrets.toml for gcp_service_account, SUPABASE_URL and SUPABASE_SERVICE_KEY.
 Consecutive sheet rows with the same date, store and receipt total become one receipt
@@ -27,11 +29,10 @@ from supabase import create_client  # noqa: E402
 
 from grocery.utils import canonical_store, normalize_category, parse_money  # noqa: E402
 
-SHEET_URL = "https://docs.google.com/spreadsheets/d/1xTZYrQlT9lVTfv6IMMCSE5zViVq-O7PhYd4zFBX0scE/edit"
 from grocery.config import IMPORT_USER  # noqa: E402,F401  (receipts imported here get this uploader)
 
 
-def read_sheet(secrets):
+def read_sheet(secrets, sheet_url):
     import gspread
     from google.oauth2.service_account import Credentials
 
@@ -42,7 +43,7 @@ def read_sheet(secrets):
             "https://www.googleapis.com/auth/drive.readonly",
         ],
     )
-    return gspread.authorize(creds).open_by_url(SHEET_URL).sheet1.get_all_values()
+    return gspread.authorize(creds).open_by_url(sheet_url).sheet1.get_all_values()
 
 
 def parse_rows(values):
@@ -86,11 +87,12 @@ def group_receipts(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--sheet", required=True, metavar="URL", help="address of the Google Sheet to import")
     parser.add_argument("--commit", action="store_true", help="actually write to Supabase")
     args = parser.parse_args()
 
     secrets = tomllib.loads((ROOT / ".streamlit" / "secrets.toml").read_text())
-    receipts = group_receipts(parse_rows(read_sheet(secrets)))
+    receipts = group_receipts(parse_rows(read_sheet(secrets, args.sheet)))
     n_items = sum(len(items) for _, items in receipts)
     for receipt, items in receipts:
         print(f"  {receipt['purchased_on']}  {receipt['store']:<25} total={receipt['total']}  items={len(items)}")

@@ -76,12 +76,16 @@ def test_missing_setup_is_explained():
         assert any("isn't set up yet" in e.value for e in at.error), kwargs
 
 
-def test_name_ignores_capitals_and_always_gets_the_same_account_and_photo(store):
-    from grocery.ui import avatar
+def test_name_ignores_capitals_and_always_gets_the_same_account_and_photo(store, tmp_path, monkeypatch):
+    from PIL import Image
 
-    for typed in ("SHIQING", "shiqing", "Shiqing", " sHiQiNg "):
-        at = sign_in(no_exc(make_app(family=["Shiqing", "Charif"]).run()), typed, CODE)
+    from grocery import ui
+
+    Image.new("RGB", (8, 8)).save(tmp_path / "anna.png")
+    monkeypatch.setattr(ui, "AVATARS", tmp_path)
+    for typed in ("ANNA", "anna", "Anna", " aNnA "):
+        at = sign_in(no_exc(make_app(family=["Anna", "Ben"]).run()), typed, CODE)
         no_exc(at)
-        assert at.session_state["user"] == "Shiqing", typed
-        assert avatar(at.session_state["user"]) and avatar(typed), typed
-    assert avatar("CHARIF") == avatar("charif") == avatar("Charif")
+        assert at.session_state["user"] == "Anna", typed
+        assert ui.avatar(at.session_state["user"]) == ui.avatar(typed) == str(tmp_path / "anna.png"), typed
+    assert ui.avatar("Ben") is None, "no photo: shown as 👤"

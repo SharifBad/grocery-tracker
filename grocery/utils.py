@@ -61,7 +61,7 @@ def normalize_category(value):
 def person_label(name, family):
     """How a stored payer/uploader name is shown and grouped: one spelling per family member.
 
-    Names are matched to FAMILY ignoring case and spaces, so "shiqing " and "Shiqing" are one
+    Names are matched to FAMILY ignoring case and spaces, so "anna " and "Anna" are one
     person; receipts from the old Google Sheet import are labelled as imported.
     """
     text = str(name or "").strip()

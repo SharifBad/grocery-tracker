@@ -114,6 +114,21 @@ def test_account_menu_has_backup_and_qr_page_works(store):
     assert at.title[0].value == "📱 Fridge QR code"
 
 
+def test_qr_page_uses_app_url_from_the_secrets_or_the_open_address(store, monkeypatch):
+    at = make_app(user="Bibi")
+    at.secrets["APP_URL"] = "https://example.streamlit.app/"
+    at.switch_page("views/qr.py").run()
+    no_exc(at)
+    assert at.text_input[0].value == "https://example.streamlit.app/"
+
+    import streamlit as st
+    monkeypatch.setattr(type(st.context), "url", property(lambda self: "https://our-app.streamlit.app/~/+/qr?x=1"))
+    at = make_app(user="Bibi")
+    at.switch_page("views/qr.py").run()
+    no_exc(at)
+    assert at.text_input[0].value == "https://our-app.streamlit.app/", "scheme and host of the open address"
+
+
 # --- Regression tests for bugs found in review ---------------------------------------------
 
 import hashlib  # noqa: E402

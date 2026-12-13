@@ -5,7 +5,7 @@ from pathlib import Path
 # cartoon Bibi, because a single face stays readable at 16-32 px.
 LOGO = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
 FAVICON = Path(__file__).resolve().parents[1] / "assets" / "favicon.png"
-# Profile photos: assets/avatars/<name in lower case>.png (e.g. shiqing.png). Missing = 👤.
+# Profile photos: assets/avatars/<name in lower case>.png (e.g. anna.png). Missing = 👤.
 AVATARS = Path(__file__).resolve().parents[1] / "assets" / "avatars"
 
 CATEGORIES = [
@@ -69,8 +69,6 @@ RETRY_DELAY_S = 5
 
 UPLOAD_TYPES = ["jpg", "jpeg", "png", "webp", "pdf"]
 MAX_RECEIPTS_AT_ONCE = 10  # files per upload with "Separate receipts" on (each is its own Gemini read)
-
-DEFAULT_APP_URL = "https://cbecbczmjofch87t5gmwuf.streamlit.app/"
 
 # The family's time zone. Streamlit Cloud servers run on UTC, so "today" (default receipt date,
 # current month) must come from here, not from the server clock. See utils.today().
