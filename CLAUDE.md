@@ -11,7 +11,7 @@
   - `dashboard.py`: month picker, metrics compared with the previous month, breakdowns by category, week and family member, and a 12-month trend.
   - `history.py`: table of receipts for a month. Selecting a row opens the editor (save or delete). The selection is remembered **by receipt id** (`history_selected`), the table key includes a hash of the listed ids, and Save/Delete buttons are keyed by id. Other family members add and delete receipts concurrently, and a row index can silently point at a different receipt.
   - `prices.py`: price tracking. Recent changes of 5% or more per item and store, and a per-item lookup with history and the cheapest store lately.
-  - `qr.py`: QR code for the fridge.
+  - `qr.py`: QR code for the fridge. It encodes `APP_URL` from the secrets, or else the address the app was opened at (`st.context.url`, scheme and host only); the live address is not in the code.
 - `grocery/`: the package the pages import.
   - `config.py`: constants (`CATEGORIES`, `GEMINI_MODEL`, retry settings). Does not import Streamlit.
   - `utils.py`: pure helpers (`to_money`, `normalize_category`, month helpers, `month_weeks`). Does not import Streamlit, so `scripts/` can use it.
@@ -22,7 +22,7 @@
   - `db.py`: **the only module that talks to Supabase.** Reads are cached with `st.cache_data`; every write calls `_invalidate()`.
   - `ui.py`: shared widgets (`receipt_editor`, `month_picker`, `flash`, `euro`).
 - `supabase/schema.sql`: tables, the `item_lines` view and the `save_receipt()` function. It is safe to re-run.
-- `scripts/import_sheet.py`: one-off migration from the old Google Sheet. It is a dry run unless you pass `--commit`.
+- `scripts/import_sheet.py`: one-off migration from the old Google Sheet, given with `--sheet URL` (the sheet's address is not in the code). It is a dry run unless you pass `--commit`.
 
 ## Data model (Supabase Postgres)
 
@@ -64,7 +64,7 @@ GitHub Actions (`.github/workflows/tests.yml`) runs both on every push.
 - `tests/receipts.py` renders synthetic thermal receipts and "phone photos". It falls back to Pillow's built-in font where DejaVu or Menlo is missing.
 - AppTest tips: change pages with `at.switch_page("views/...")`; upload with `at.file_uploader[0].set_value((name, bytes, mime))`; to jump to the review step, put a `draft` in `at.session_state`.
 - `tests/sql/schema_v1.sql` is the first released schema. The SQL test upgrades from it to check that re-running `schema.sql` on an existing database works.
-- The separate-receipts flow (2026-12-09), the backup download and the earlier crop box were checked by hand-run Playwright scripts (Chromium at phone size, against a copy of the app with fake secrets and a fake Supabase). They are not part of CI.
+- The separate-receipts flow (2026-12-09), "Upload all" (2026-12-13), the backup download and the earlier crop box were checked by hand-run Playwright scripts (Chromium at phone size, against a copy of the app with fake secrets and a fake Supabase). They are not part of CI.
 - Never test against the production Supabase project; it holds the family's live data.
 
 ## Gemini token use
@@ -95,7 +95,7 @@ Measured 2026-11-06 with gemini-3.8-flash on simulated phone photos of 25- and 4
 ## Family features
 
 - **Paid by**: the review form (upload and History) has "🙋 I paid for this", on by default (`ui.payer_picker`). Off means the other family member paid; with 3+ people a "Who paid?" dropdown appears, and with one person there's no toggle. `uploaded_by` still records who added it. The dashboard's "By family member" table, the History table and search show who **paid**. Use `db.paid_by(receipt)`, which falls back to the uploader. `save_receipt` keeps the existing payer when an edit doesn't send one. Like quantity, `db._has_column("receipts", "paid_by")` lets the code deploy before `schema.sql` is re-run (everyone is then counted as having paid for what they uploaded).
-- **Just for me** (`receipts.personal`): a second toggle under "I paid for this", **off by default**, so a receipt is for the family unless marked. The label follows the payer ("👤 Just for me" / "👤 Just for Charif"): it means bought for whoever paid. It hides nothing (hence 👤, not a lock); it only changes the split in the dashboard's "By family member": Family / 👤 Own / Total (short headers so all columns fit on a phone). History marks such receipts "Name 👤". "Read again" keeps who paid and this toggle.
+- **Just for me** (`receipts.personal`): a second toggle under "I paid for this", **off by default**, so a receipt is for the family unless marked. The label follows the payer ("👤 Just for me" / "👤 Just for Ben"): it means bought for whoever paid. It hides nothing (hence 👤, not a lock); it only changes the split in the dashboard's "By family member": Family / 👤 Own / Total (short headers so all columns fit on a phone). History marks such receipts "Name 👤". "Read again" keeps who paid and this toggle.
 - **"By family member" rows:** grouped by `utils.person_label`, which maps names onto the FAMILY spelling ignoring case and spaces (one row per person) and labels `config.IMPORT_USER` ("sheet-import", from `scripts/import_sheet.py`) as "📄 Imported". Family members come first, biggest total first, then everyone else. People without a profile photo get a transparent pixel from `ui.avatar_data_uri`; `None` would show as the text "None". All other totals, budgets and charts still include personal spending. `db.is_personal(receipt)`; `_has_column("receipts", "personal")` makes it False until `schema.sql` is re-run. The backup CSV has a `just_for_payer` column.
 - **Remembered categories** (table `category_memory`, keyed by `utils.item_key(name)`): after a Gemini read, the upload page applies categories the family set before. On save, a category is remembered only when the user set it themselves: when it differs from what was suggested, or the item was added by hand. History edits are remembered too. Failures never block saving.
 - **Budgets** (table `budgets`; `TOTAL` is the overall budget): dashboard progress bars, a warning at 80%, an error when over, and a 🎯 popover to set them. If the table is missing, the section is simply hidden.
@@ -107,6 +107,7 @@ Measured 2026-11-06 with gemini-3.8-flash on simulated phone photos of 25- and 4
 - **Photos are prepared automatically** (2026-12-09). There used to be turn buttons, a tilt slider and a crop box (`streamlit-cropper`); the owner had them removed because cropping by hand barely changed token use (pixel size doesn't change tokens, see above). The phone's EXIF rotation and the auto-crop remain.
 - **Long receipts**: up to `extract.MAX_PARTS` (3) photos of **one** receipt. All parts are sent in one Gemini call, plus a note to list overlapping items once; the note is only added for 2+ parts. A PDF is read on its own.
 - **Separate receipts** (toggle "🧾 Separate receipts (different shops or days)", off by default): every file is its own receipt, up to `config.MAX_RECEIPTS_AT_ONCE` (10). "✨ Read N receipts" reads them one by one; the first becomes the draft, the rest wait in `st.session_state["queue"]`, and reads that failed are listed in `"read_failures"` while the others go on. Each draft carries `batch = (n, total)` for the "Receipt n of N" heading. Save or "⏭️ Skip" moves to the next one (the last one shows Discard), and "🗑️ Discard the N receipts still to check" drops the rest. Each receipt has its own "I paid for this", "Just for me" and "Read again". With the toggle off, 4+ photos or a PDF among other files shows an error that points to the toggle.
+  - **"⚡ Upload all N"** (next to "✨ Read N receipts and check each", 2026-12-13): reviewing is optional. Each receipt is saved as soon as it's read, paid by the uploader and for the family, and the flash lists what was saved. `needs_a_look` holds back any receipt with no items, no date, a future date, no shop, no total, items that don't add up to the total (±`ADDS_UP_TOLERANCE`), or a likely duplicate (this includes a copy saved earlier in the same batch). A failed duplicate check or a failed save also holds it back. Held receipts go through the normal review queue, with the reason in `draft["check_why"]` ("👀 Not saved yet: …"). Unreadable files are listed on whichever step comes next. Category memory needs no update: nothing was corrected.
 - **After deploying these:** re-run `supabase/schema.sql` in Supabase to create `category_memory` and `budgets`. It's safe to re-run.
 
 ## Quantities
@@ -134,10 +135,27 @@ Measured 2026-11-06 with gemini-3.8-flash on simulated phone photos of 25- and 4
 - **Images:** `imaging.load_photo` puts transparency onto white, rescales 16-bit images, rejects tiny or garbage files with `UnusableImage`, and decodes huge JPEGs at reduced size. `imaging.clamp_box` keeps crop boxes inside the picture. An unusable file is reported by name and the others are still read.
 - **Money text:** `utils.parse_money` handles `1.234,56`, `1,234.56`, `EUR 2,50` and the Unicode minus, and returns None when it can't read the value. The import script reports unreadable cells and can be re-run safely, because it skips receipts already imported.
 
+## Two repositories
+
+- **This repo is the family's own copy** and deploys the live app. It should be private.
+- **The public copy**, https://github.com/shiqueenTang/receipts-tracker (git remote `public`), has no shared history: each update is one new commit with this repo's current `main`, minus `assets/avatars/` (cartoons of real people, named after them). Commits there use the GitHub noreply address, so no personal email is published. Without avatars the app shows 👤, and the tests don't depend on them.
+- Nothing personal goes in the code: the live address, the old sheet's address, family names and the family code live in the secrets or on the command line. Tests and examples use made-up names (Bibi, Mom, Dad, Anna, Ben).
+- To update the public copy (no working-tree changes):
+
+  ```bash
+  git fetch public
+  export GIT_INDEX_FILE=$(mktemp -u) GIT_AUTHOR_NAME=lilaispurple GIT_COMMITTER_NAME=lilaispurple \
+         GIT_AUTHOR_EMAIL=96712710+shiqueenTang@users.noreply.github.com GIT_COMMITTER_EMAIL=96712710+shiqueenTang@users.noreply.github.com
+  git read-tree main && git rm -r -q --cached assets/avatars
+  commit=$(git commit-tree "$(git write-tree)" -p public/main -m "Update: <what changed>")
+  unset GIT_INDEX_FILE GIT_AUTHOR_NAME GIT_COMMITTER_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_EMAIL
+  git push public "$commit":refs/heads/main
+  ```
+
 ## Logo and profile photos
 
-- `assets/logo.png` (`config.LOGO`): a cartoon of the family (512 px), shown on the sign-in page only (`ui.brand_header`; there is no header logo after sign-in). `assets/favicon.png` (`config.FAVICON`) is a round crop of cartoon Bibi for the browser tab. The originals (`logo.jpeg` photo, `logo-cartoon-original.png`) are gitignored; only cartoon images are committed because the repo is public.
-- Profile photos: `assets/avatars/<lower-case name>.png`, e.g. `shiqing.png` and `charif.png` (cartoon crops of the logo). `ui.avatar(name)` finds them, ignoring case, and returns None, meaning 👤, for anyone without one. They appear in the top row, the 👤 menu, and the dashboard's "By family member" table (`ui.avatar_data_uri` for `ImageColumn`). To add someone, save a round 192 px PNG under their name.
+- `assets/logo.png` (`config.LOGO`): a cartoon of the family (512 px), shown on the sign-in page only (`ui.brand_header`; there is no header logo after sign-in). `assets/favicon.png` (`config.FAVICON`) is a round crop of cartoon Bibi for the browser tab. The originals (`logo.jpeg` photo, `logo-cartoon-original.png`) are gitignored; only cartoon images are committed.
+- Profile photos: `assets/avatars/<lower-case name>.png`, e.g. `anna.png` (the family's are cartoon crops of the logo). `ui.avatar(name)` finds them, ignoring case, and returns None, meaning 👤, for anyone without one. They appear in the top row, the 👤 menu, and the dashboard's "By family member" table (`ui.avatar_data_uri` for `ImageColumn`). To add someone, save a round 192 px PNG under their name.
 
 ## Conventions and gotchas
 
